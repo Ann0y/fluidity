@@ -677,19 +677,43 @@ void RCDuoWorkerIOClose(RCDuoWorkerIO *io) {
     }
 }
 
+static BOOL RCIOUses39BitVA(void) {
+    static dispatch_once_t once;
+    static BOOL uses39BitVA;
+    dispatch_once(&once, ^{
+        uses39BitVA = KRWDuoRemoteCallCurrentTarget() ==
+            KRWDuoRemoteCallTarget24B156H14;
+    });
+    return uses39BitVA;
+}
+
+static uint64_t RCIOVAAddressMask(void) {
+    return RCIOUses39BitVA() ? UINT64_C(0x7fffffffff) : kDuoWorkerVAMask;
+}
+
+static uint64_t RCIOVAAddressSign(void) {
+    return RCIOUses39BitVA() ? UINT64_C(0x4000000000) : kDuoWorkerVASign;
+}
+
 static BOOL RCIOIsKernelPointer(uint64_t value) {
     uint64_t normalized = value | kDuoWorkerTagMask;
     return value != 0 &&
         (normalized & UINT64_C(0xfffffc0000000000)) ==
             UINT64_C(0xfffffc0000000000) &&
-        (value & kDuoWorkerVASign) != 0;
+        (value & RCIOVAAddressSign()) != 0;
 }
 
 static uint64_t RCIOPointerForAccess(uint64_t raw) {
-    if (RCIOIsKernelPointer(raw)) return raw;
-    uint64_t value = raw & kDuoWorkerVAMask;
-    if (value & kDuoWorkerVASign) value |= ~kDuoWorkerVAMask;
-    return (value & ~kDuoWorkerTagMask) | (raw & kDuoWorkerTagMask);
+    // The worker uses these values as addresses for further reads, so the
+    // data-PAC tag must be dropped.  The A15 / 24B156 target is 39-bit VA.
+    uint64_t mask = RCIOVAAddressMask();
+    uint64_t value = raw & mask;
+    if (value & RCIOVAAddressSign()) value |= ~mask;
+    if (!RCIOUses39BitVA()) {
+        if (RCIOIsKernelPointer(raw)) return raw;
+        return (value & ~kDuoWorkerTagMask) | (raw & kDuoWorkerTagMask);
+    }
+    return value;
 }
 
 static BOOL RCIOWorkerRead64(uint64_t address, uint64_t *value,
