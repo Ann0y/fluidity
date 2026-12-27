@@ -1,0 +1,172 @@
+name: Build Fluidity unsigned IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+
+permissions:
+  contents: read
+
+jobs:
+  fluidity:
+    name: Fluidity IPA (iPhone14,5 / 24B156)
+    runs-on: xcode-27
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Select Xcode 27
+        shell: bash
+        run: |
+          set -euxo pipefail
+          ls -d /Applications/Xcode*.app || true
+          for p in /Applications/Xcode_27.2.app /Applications/Xcode_27.2.0.app /Applications/Xcode_27.3.app /Applications/Xcode_27.app; do
+            if [ -d "$p" ]; then sudo xcode-select -s "$p"; break; fi
+          done
+          xcode-select -p
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Validate iPhone14,5 RemoteCall offset table
+        shell: bash
+        run: |
+          set -euxo pipefail
+          HEADER="Fluidity/remotecall/offsets_24a94425.h"
+          test -f "$HEADER"
+
+          # The iPhone14,5 / 24B156 tuple and its two exact-build globals must
+          # stay in the table; a build-only fallback is not acceptable.
+          grep -Fq 'KRWDuoRemoteCallTarget24B156H14' "$HEADER"
+          grep -Fq 'iPhone14,5' "$HEADER"
+          grep -Fq '0xfffffff00adb4640ULL' "$HEADER"
+          grep -Fq '0xfffffff00adf42d8ULL' "$HEADER"
+
+          # Compile the header on the macOS host as a syntax/type check.
+          cat > /tmp/rc_offsets_check.m <<'EOF'
+          #include <stdint.h>
+          #include "Fluidity/remotecall/offsets_24a94425.h"
+          int main(void) {
+              const KRWDuoRemoteCallOffsets *o =
+                  &kKRWDuoRemoteCallOffsets24B156H14;
+              return o->allproc == 0;
+          }
+          EOF
+          xcrun clang -fblocks -fsyntax-only \
+            -isysroot "$(xcrun --sdk macosx --show-sdk-path)" \
+            -I. /tmp/rc_offsets_check.m
+
+      - name: Fetch exact iPhone14,5 / 24B156 kernelcache
+        shell: bash
+        run: |
+          set -euxo pipefail
+          python3 tools/fetch_ipsw_file.py \
+            --url "https://updates.cdn-apple.com/2026FallFCS/05302ab2-05a1-411b-a6d7-e70f3e7580b4/iPhone14,5_27.2.1_24B156_Restore.ipsw" \
+            --member "kernelcache.release.iphone14" \
+            --out "resources/kernelcache.iphone14,5-24B156"
+
+          # Verify the embedded LZFSE kernel is the exact profile kernelcache.
+          cat > /tmp/decode_lzfse.c <<'EOF'
+          #include <compression.h>
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <string.h>
+          int main(int argc, char **argv) {
+              if (argc != 3) return 2;
+              FILE *in = fopen(argv[1], "rb");
+              if (!in) return 3;
+              fseek(in, 0, SEEK_END);
+              long sz = ftell(in);
+              fseek(in, 0, SEEK_SET);
+              unsigned char *src = malloc((size_t)sz);
+              if (!src) return 4;
+              if (fread(src, 1, (size_t)sz, in) != (size_t)sz) return 5;
+              fclose(in);
+              size_t off = 0;
+              for (size_t i = 0; i + 4 < (size_t)sz && i < 4096; i++) {
+                  if (!memcmp(src + i, "bvx", 3)) { off = i; break; }
+              }
+              if (!off) return 6;
+              size_t cap = 512u << 20;
+              unsigned char *dst = malloc(cap);
+              if (!dst) return 7;
+              size_t n = compression_decode_buffer(
+                  dst, cap, src + off, (size_t)sz - off, NULL,
+                  COMPRESSION_LZFSE);
+              if (!n) return 8;
+              FILE *out = fopen(argv[2], "wb");
+              if (!out) return 9;
+              if (fwrite(dst, 1, n, out) != n) return 10;
+              fclose(out);
+              free(src);
+              free(dst);
+              fprintf(stderr, "decoded %zu bytes\n", n);
+              return 0;
+          }
+          EOF
+          clang -O2 -o /tmp/decode_lzfse /tmp/decode_lzfse.c -lcompression
+          /tmp/decode_lzfse "resources/kernelcache.iphone14,5-24B156" \
+            /tmp/kernelcache.iphone14,5-24B156.raw
+          RAW_SHA="$(shasum -a 256 /tmp/kernelcache.iphone14,5-24B156.raw | awk '{print $1}')"
+          test "$RAW_SHA" = "fed58902d4f4b9d36673e9dc54bb2faa98baf13fc8a22ecad7199176b2c4a267"
+
+      - name: Build Fluidity.app (Release, arm64e, unsigned)
+        shell: bash
+        run: |
+          set -euxo pipefail
+          xcodebuild \
+            -project Fluidity.xcodeproj \
+            -target Fluidity \
+            -configuration Release \
+            -sdk iphoneos \
+            ARCHS=arm64e \
+            ONLY_ACTIVE_ARCH=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGN_STYLE=Manual \
+            DEVELOPMENT_TEAM="" \
+            PROVISIONING_PROFILE_SPECIFIER="" \
+            clean build
+
+      - name: Package unsigned IPA
+        shell: bash
+        run: |
+          set -euxo pipefail
+          APP="$(find build -type d -name 'Fluidity.app' -path '*Release-iphoneos*' -print -quit)"
+          test -n "$APP"
+          echo "APP=$APP"
+
+          test -f "$APP/Fluidity"
+          test -f "$APP/Info.plist"
+          strings "$APP/Fluidity" > /tmp/fluidity.strings
+          grep -Fq 'iphone14,5-24B156' /tmp/fluidity.strings
+          grep -Fq 'iPhone14,5' /tmp/fluidity.strings
+          test -f "$APP/zero_h18_template.hwx"
+          test -f "$APP/read_template.hwx"
+          test -f "$APP/write_max_template.hwx"
+          test -f "$APP/write_exact6_template.hwx"
+
+          # Bundle the exact kernelcache so KASLR does not need to download it
+          # from Apple's CDN on the device.
+          cp "resources/kernelcache.iphone14,5-24B156" \
+            "$APP/kernelcache.iphone14,5-24B156"
+          test -f "$APP/kernelcache.iphone14,5-24B156"
+
+          rm -rf Payload Fluidity-unsigned.ipa Fluidity-unsigned.ipa.sha256
+          mkdir -p Payload
+          cp -R "$APP" Payload/Fluidity.app
+          zip -qry Fluidity-unsigned.ipa Payload
+          shasum -a 256 Fluidity-unsigned.ipa | tee Fluidity-unsigned.ipa.sha256
+          unzip -l Fluidity-unsigned.ipa > /tmp/ipa-list.txt
+          head -n 60 /tmp/ipa-list.txt
+
+      - name: Upload unsigned IPA
+        uses: actions/upload-artifact@v7
+        with:
+          name: Fluidity-unsigned-ipa
+          path: |
+            Fluidity-unsigned.ipa
+            Fluidity-unsigned.ipa.sha256
+          if-no-files-found: error
