@@ -367,8 +367,13 @@ int krw_kread_bulk_session_begin(void) {
                 @"bulk session requested before KRW initialization");
         }
         if ([gContext supportsStableSocketCarrier]) {
-            return SetError(KRWStatusInvalidArgument,
-                @"bulk ANE session is unavailable after socket carrier setup");
+            // The socket carrier acknowledges every direct read/write itself;
+            // there is no ANE bulk window to open.  Keep the worker protocol
+            // unchanged by reporting a successful (empty) session.
+            gLastError = @"";
+            [gContext recordAPIEvent:
+                @"KRW_API bulk_session_begin SKIP route=socket"];
+            return KRWStatusOK;
         }
         NSError *error = nil;
         if (![gContext beginBulkReadSessionWithError:&error]) {
@@ -397,6 +402,12 @@ int krw_kread_bulk_session_end(void) {
             return SetError(KRWStatusNotReady,
                 @"bulk cleanup requested without a context");
         }
+        if ([gContext supportsStableSocketCarrier]) {
+            gLastError = @"";
+            [gContext recordAPIEvent:
+                @"KRW_API bulk_session_end SKIP route=socket"];
+            return KRWStatusOK;
+        }
         NSError *error = nil;
         if (![gContext endBulkReadSessionWithError:&error]) {
             return SetError(KRWStatusPrimitiveFailed,
@@ -424,8 +435,22 @@ int krw_kmax64(uint64_t address, uint64_t value) {
             return SetError(KRWStatusNotReady, @"kmax64 before krw_init");
         }
         if ([gContext supportsStableSocketCarrier]) {
-            return SetError(KRWStatusInvalidArgument,
-                @"atomic kmax64 is unavailable after ANE stops");
+            // The socket carrier has no atomic max primitive.  The call sites
+            // that need this are controlled, monotonic fields (a forged TRO
+            // owner and the exception-guard words), so a serialized
+            // read-compare-exact-write is sufficient here.
+            uint64_t current = 0;
+            int readStatus = krw_kreadbuf(address, &current,
+                                          sizeof(current));
+            if (readStatus != KRWStatusOK) return readStatus;
+            if (value <= current) {
+                gLastError = @"";
+                [gContext recordAPIEvent:[NSString stringWithFormat:
+                    @"KRW_API kmax64 SKIP route=socket address=%@ current=%@ value=%@",
+                    Hex64(address), Hex64(current), Hex64(value)]];
+                return KRWStatusOK;
+            }
+            return krw_kwritebuf(address, &value, sizeof(value));
         }
         NSError *error = nil;
         if (![gContext write64MaxAtAddress:address value:value
@@ -541,6 +566,12 @@ int krw_kwrite64_observed(uint64_t address, uint64_t value) {
         if ((address & 7) != 0) {
             return SetError(KRWStatusInvalidArgument,
                 @"kwrite64_observed requires an aligned qword");
+        }
+        if ([gContext supportsStableSocketCarrier]) {
+            // socketCarrierWriteAtAddress already reads back every chunk and
+            // rolls back neighbours, so it provides the observation guarantee
+            // that the ANE-only observed route was used for.
+            return krw_kwritebuf(address, &value, sizeof(value));
         }
         if (!gContext.isBulkReadSessionActive) {
             return SetError(KRWStatusNotReady,
