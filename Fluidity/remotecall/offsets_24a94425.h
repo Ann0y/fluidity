@@ -234,8 +234,9 @@ typedef enum {
  * shared with iPad16,1/24B156: the fields from thread->mach_exc_info onward
  * sit 0x10 bytes lower than on iPhone18,1/24B156 (thread->mutex is +0x430,
  * not H18's +0x448).  This was checked in the exact kernel:
- *  - thread_terminate 0xfffffff00a296024: AST word at +0x42c, mutex at
- *    +0x430, ipc_active byte at +0x42b.
+ *  - thread_terminate 0xfffffff00a296024: AST word at +0x42c, mutex base at
+ *    +0x430, ipc_active byte at +0x42b.  The lck_mtx_data owner/state word
+ *    (the value RemoteCall forges) is mutex+8, i.e. +0x438.
  *  - get_thread_ro callers: thread->t_tro at +0x410, thread_ro->task at
  *    +0x28, thread_ro->proc at +0x18.
  *  - task thread dequeue: task->threads at +0x50 with the thread linkage at
@@ -299,7 +300,8 @@ static const KRWDuoRemoteCallOffsets kKRWDuoRemoteCallOffsets24B156H14 = {
     .thread_machine_cpu_data = 0x1b8,
     .thread_rop_pid = 0x1d0,
     .thread_jop_pid = 0x1d8,
-    .thread_mutex_lck_mtx_data = 0x430,
+    /* lck_mtx_data (owner/state), not the lck_mtx_t base at +0x430. */
+    .thread_mutex_lck_mtx_data = 0x438,
     /* ctid follows ast by the same +0xbc used by 24A94425 and H18. */
     .thread_ctid = 0x4e8,
     /* struct thread mach_exc_info starts at +0x3b0 on the A15 layout. */
